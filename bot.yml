@@ -1,0 +1,42 @@
+name: football-bot
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+  pages: write
+concurrency: football-bot
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    env:
+      FOOTBALL_TOKEN: ${{ secrets.FOOTBALL_TOKEN }}
+      BUFFER_KEY: ${{ secrets.BUFFER_KEY }}
+      COMPETITION: PL
+      PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: which ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+      - run: python bot.py render
+      - name: Upload video to Pages and post
+        if: hashFiles('pending.json') != ''
+        run: |
+          git config user.name bot
+          git config user.email bot@users.noreply.github.com
+          git add -A docs
+          git diff --cached --quiet || (git commit -m video && git push)
+          gh api -X POST repos/${{ github.repository }}/pages/builds
+          python bot.py publish
+      - name: Save state
+        if: always() && hashFiles('done.json') != ''
+        run: |
+          git config user.name bot
+          git config user.email bot@users.noreply.github.com
+          git add done.json
+          git diff --cached --quiet || (git commit -m state && git push)
