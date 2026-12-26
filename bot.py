@@ -1,8 +1,8 @@
 """python bot.py render | publish | demo"""
-import datetime as dt, json, os, subprocess, sys, time
+import array, datetime as dt, hashlib, json, math, os, subprocess, sys, tempfile, time, wave
 from pathlib import Path
 import requests
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageColor, ImageDraw, ImageFont
 
 W, H, FPS, SECONDS = 1080, 1920, 24, 30
 STATE, PENDING = Path("done.json"), Path("pending.json")
@@ -36,51 +36,107 @@ def verdict(m):
 
 def text(d, y, s, size, color="white", dx=0):
     font = ImageFont.load_default(size=size)
-    while d.textlength(s, font=font) > W - 100:
+    while d.textlength(s, font=font) > W - 160:
         size -= 4
         font = ImageFont.load_default(size=size)
+    d.text((W / 2 + dx + 4, y + 5), s, font=font, fill=(0, 0, 0), anchor="mm")
     d.text((W / 2 + dx, y), s, font=font, fill=color, anchor="mm")
 
+def colour(name):  # our own colour per team, not the club's branding
+    hue = int(hashlib.md5(name.encode()).hexdigest()[:2], 16) * 360 // 256
+    return ImageColor.getrgb(f"hsl({hue},70%,45%)")
+
+def card(d, m, team, y, dx):
+    d.rounded_rectangle([70 + dx, y - 130, W - 70 + dx, y + 130], 50,
+                        fill=colour(m[team]), outline="white", width=5)
+    text(d, y, m[team], 96, dx=dx)
+
+GOLD = (255, 205, 60)
+BACK = Image.linear_gradient("L").resize((W, H))
+BACK = Image.composite(Image.new("RGB", (W, H), (70, 15, 110)),
+                       Image.new("RGB", (W, H), (5, 12, 45)), BACK)
+
 def frame(m, t):
-    im = Image.new("RGB", (W, H), (8, 60, 35))
+    im = BACK.copy()
     d = ImageDraw.Draw(im)
-    for i in range(-1, 13):  # moving pitch stripes
-        y = i * 180 + (t * 60) % 360
-        if i % 2 == 0:
-            d.rectangle([0, y, W, y + 180], fill=(10, 75, 43))
-    slide = int(max(0, 1 - (t % 6)) ** 3 * W)  # each scene slides in
+    for i in range(-4, 9):  # moving diagonal light beams
+        x = i * 320 + (t * 90) % 320
+        d.polygon([(x, 0), (x + 70, 0), (x - 500, H), (x - 570, H)], fill=(45, 30, 100))
+    slide = int(max(0, 1 - (t % 6) * 1.5) ** 3 * W)
     scene = int(t // 6)
-    text(d, 200, m["league"], 56, "yellow")
+    d.rounded_rectangle([120, 140, W - 120, 270], 65, fill=GOLD)
+    f = ImageFont.load_default(size=52)
+    d.text((W / 2, 205), m["league"], font=f, fill=(20, 10, 50), anchor="mm")
     if scene == 0:
-        text(d, 850, "FULL TIME", 160, dx=slide)
+        pulse = int(12 * math.sin(t * 6))
+        text(d, 820, "FULL TIME", 180 + pulse, dx=slide)
+        text(d, 1050, "Match result", 70, GOLD, -slide)
     elif scene == 1:
-        text(d, 750, m["home"], 100, dx=-slide)
-        text(d, 950, "vs", 70, "yellow")
-        text(d, 1150, m["away"], 100, dx=slide)
+        card(d, m, "home", 700, -slide)
+        text(d, 960, "VS", 130, GOLD)
+        card(d, m, "away", 1220, slide)
     else:
-        grow = min(1, (t - 12) / 3) if scene == 2 else 1  # score counts up
-        text(d, 650, m["home"], 90)
-        text(d, 950, f"{round(m['hs'] * grow)} - {round(m['as'] * grow)}", 260, "yellow")
-        text(d, 1250, m["away"], 90)
+        grow = min(1, (t - 12) / 3)
+        card(d, m, "home", 600, 0)
+        text(d, 940, f"{round(m['hs'] * grow)}  -  {round(m['as'] * grow)}", 280, GOLD)
+        card(d, m, "away", 1280, 0)
         if scene == 3:
-            text(d, 1500, verdict(m), 70, dx=slide)
+            text(d, 1550, verdict(m), 80, dx=slide)
         if scene == 4:
-            text(d, 1500, "Follow for more results", 64, dx=slide)
-    d.ellipse([t / SECONDS * (W - 60), 1780, t / SECONDS * (W - 60) + 60, 1840], fill="white")
+            text(d, 1550, "Follow for more!", 80, GOLD, slide)
+    d.rounded_rectangle([80, 1780, W - 80, 1800], 10, fill=(90, 80, 140))
+    d.rounded_rectangle([80, 1780, 100 + (W - 180) * t / SECONDS, 1800], 10, fill=GOLD)
     return im
+
+def music(path, rate=44100):  # original beat made here, so no copyright claims
+    chords = [(220, 262, 330), (175, 220, 262), (262, 330, 392), (196, 247, 294)]
+    out = array.array("h")
+    for n in range(rate * SECONDS):
+        t = n / rate
+        chord = chords[int(t // 2) % 4]
+        beat = t % 0.5
+        kick = math.sin(2 * math.pi * (50 * beat - 4 * math.exp(-20 * beat))) * math.exp(-9 * beat)
+        bass = math.sin(2 * math.pi * chord[0] / 2 * t) * math.exp(-4 * (t % 0.25))
+        pad = sum(math.sin(2 * math.pi * f * t) for f in chord) / 3
+        fade = min(1, t, SECONDS - t)
+        out.append(int(32000 * fade * (0.4 * kick + 0.2 * bass + 0.15 * pad)))
+    with wave.open(str(path), "wb") as w:
+        w.setparams((1, 2, rate, 0, "NONE", "NONE"))
+        w.writeframes(out.tobytes())
+
+def voice(m, path):
+    script = (f"Full time in the {m['league']}. {m['home']} against {m['away']}. "
+              f"The final score: {m['home']} {m['hs']}, {m['away']} {m['as']}. "
+              f"{verdict(m)} Follow for more results.")
+    try:
+        subprocess.run(["edge-tts", "--voice", os.getenv("VOICE") or "en-GB-RyanNeural",
+                        "--text", script, "--write-media", str(path)], check=True, timeout=90)
+        return path.stat().st_size > 0
+    except Exception as e:
+        print("Voiceover skipped:", e)
+        return False
 
 def render(m, path):
     path.parent.mkdir(exist_ok=True)
-    p = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error",
-        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
-        "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-t", str(SECONDS),
-        "-movflags", "+faststart", str(path)], stdin=subprocess.PIPE)
-    for i in range(FPS * SECONDS):
-        p.stdin.write(frame(m, i / FPS).tobytes())
-    p.stdin.close()
-    if p.wait():
-        sys.exit("ffmpeg failed")
+    with tempfile.TemporaryDirectory() as tmp:
+        beat, speech = Path(tmp) / "beat.wav", Path(tmp) / "voice.mp3"
+        music(beat)
+        audio = ["-i", str(beat)]
+        mix = "[1:a]volume=0.8[a]"
+        if voice(m, speech):
+            audio += ["-i", str(speech)]
+            mix = ("[1:a]volume=0.3[m];[2:a]adelay=1000:all=1,volume=1.4[v];"
+                   "[m][v]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[a]")
+        p = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
+            *audio, "-filter_complex", mix, "-map", "0:v", "-map", "[a]",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "44100",
+            "-t", str(SECONDS), "-movflags", "+faststart", str(path)], stdin=subprocess.PIPE)
+        for i in range(FPS * SECONDS):
+            p.stdin.write(frame(m, i / FPS).tobytes())
+        p.stdin.close()
+        if p.wait():
+            sys.exit("ffmpeg failed")
 
 def buffer(query, variables=None):
     r = requests.post("https://api.buffer.com", json={"query": query, "variables": variables},
