@@ -298,6 +298,10 @@ def publish():
         s = c["service"]
         if s not in meta or s in rec["sent"]:
             continue
+        # Buffer free plan: keep YouTube to one Short per 24 hours
+        if s == "youtube" and time.time() - done.get("_youtube_last", 0) < 24.25 * 3600:
+            print("YouTube skipped: daily limit")
+            continue
         post = {"channelId": c["id"], "text": title(m) + " #football #shorts",
                 "schedulingType": "automatic", "mode": "shareNow",
                 "assets": [{"video": {"url": url}}]}
@@ -308,6 +312,8 @@ def publish():
             if "post" not in result:
                 raise RuntimeError(result.get("message"))
             rec["sent"].append(s)
+            if s == "youtube":
+                done["_youtube_last"] = time.time()
             print("Sent:", s)
         except Exception as e:
             failed = True
