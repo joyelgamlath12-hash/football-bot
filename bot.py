@@ -1,5 +1,5 @@
 """python bot.py render | publish | demo"""
-import array, datetime as dt, hashlib, json, math, os, subprocess, sys, tempfile, time, wave
+import array, datetime as dt, difflib, hashlib, json, math, os, subprocess, sys, tempfile, time, unicodedata, wave
 from pathlib import Path
 import requests
 from PIL import Image, ImageColor, ImageDraw, ImageFont
@@ -10,21 +10,34 @@ STATE, PENDING = Path("done.json"), Path("pending.json")
 def load():
     return json.loads(STATE.read_text()) if STATE.exists() else {}
 
+LEAGUES = {"PL": "eng.1", "PD": "esp.1", "SA": "ita.1", "BL1": "ger.1", "FL1": "fra.1", "CL": "uefa.champions"}
+
 def next_match():
     today = dt.datetime.now(dt.timezone.utc).date()
-    comp = os.getenv("COMPETITION") or "PL"
-    r = requests.get(f"https://api.football-data.org/v4/competitions/{comp}/matches",
-        headers={"X-Auth-Token": os.environ["FOOTBALL_TOKEN"]},
-        params={"dateFrom": today - dt.timedelta(days=2), "dateTo": today + dt.timedelta(days=1)},
-        timeout=30)
-    r.raise_for_status()
+    wanted = [c.strip() for c in (os.getenv("COMPETITIONS") or os.getenv("COMPETITION") or "PL,PD,SA,BL1,FL1,CL").split(",") if c.strip()]
     done = load()
-    for m in r.json()["matches"]:
-        if m["status"] == "FINISHED" and not done.get(str(m["id"]), {}).get("complete"):
-            score = m["score"]["fullTime"]
-            return {"id": str(m["id"]), "league": m["competition"]["name"],
+    found = []
+    for comp in wanted:
+        try:
+            r = requests.get(f"https://api.football-data.org/v4/competitions/{comp}/matches",
+                headers={"X-Auth-Token": os.environ["FOOTBALL_TOKEN"]},
+                params={"dateFrom": today - dt.timedelta(days=2), "dateTo": today + dt.timedelta(days=1)},
+                timeout=30)
+            r.raise_for_status()
+        except Exception as e:
+            print("League skipped:", comp, e)
+            time.sleep(7)
+            continue
+        for m in r.json()["matches"]:
+            if m["status"] == "FINISHED" and not done.get(str(m["id"]), {}).get("complete"):
+                score = m["score"]["fullTime"]
+                found.append({"id": str(m["id"]), "comp": comp, "league": m["competition"]["name"],
                     "home": m["homeTeam"]["shortName"], "away": m["awayTeam"]["shortName"],
-                    "hs": score["home"], "as": score["away"]}
+                    "hs": score["home"], "as": score["away"], "date": m["utcDate"],
+                    "homeFull": m["homeTeam"]["name"], "awayFull": m["awayTeam"]["name"]})
+        time.sleep(7)  # free plan allows about 10 requests a minute
+    found.sort(key=lambda x: x["date"])
+    return found[0] if found else None
 
 def title(m):
     return f"{m['home']} {m['hs']}-{m['as']} {m['away']} | {m['league']}"[:100]
@@ -56,7 +69,7 @@ BACK = Image.linear_gradient("L").resize((W, H))
 BACK = Image.composite(Image.new("RGB", (W, H), (70, 15, 110)),
                        Image.new("RGB", (W, H), (5, 12, 45)), BACK)
 
-def frame(m, t):
+def base_frame(m, t):
     im = BACK.copy()
     d = ImageDraw.Draw(im)
     for i in range(-4, 9):  # moving diagonal light beams
@@ -88,6 +101,114 @@ def frame(m, t):
     d.rounded_rectangle([80, 1780, 100 + (W - 180) * t / SECONDS, 1800], 10, fill=GOLD)
     return im
 
+def plain(name):
+    words = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower().split()
+    return " ".join(w for w in words if w not in ("fc", "afc", "cf"))
+
+def alike(a, b):
+    return difflib.SequenceMatcher(None, plain(a), plain(b)).ratio()
+
+def goal_events(m):  # ESPN's unofficial free feed; any problem means no animation
+    base = "https://site.api.espn.com/apis/site/v2/sports/soccer/" + LEAGUES[m["comp"]]
+    day = m["date"][:10].replace("-", "")
+    board = requests.get(base + "/scoreboard", params={"dates": day}, timeout=30).json()
+    best, event = 0, None
+    for e in board.get("events", []):
+        side = {c["homeAway"]: c for c in e["competitions"][0]["competitors"]}
+        score = alike(m["homeFull"], side["home"]["team"]["displayName"]) + \
+                alike(m["awayFull"], side["away"]["team"]["displayName"])
+        if score > best and int(side["home"]["score"]) == m["hs"] and int(side["away"]["score"]) == m["as"]:
+            best, event = score, e
+    if best < 1.3:
+        raise RuntimeError("match not found on ESPN")
+    data = requests.get(base + "/summary", params={"event": event["id"]}, timeout=30).json()
+    goals = []
+    for k in data.get("keyEvents", []):
+        if not k.get("scoringPlay") or k.get("shootout"):
+            continue
+        people = [p["athlete"]["displayName"] for p in k.get("participants", [])]
+        kind = (k.get("type", {}).get("text", "") + " " + k.get("text", "")).lower()
+        team = k.get("team", {}).get("displayName", "")
+        goals.append({"minute": k.get("clock", {}).get("displayValue", ""),
+            "scorer": people[0] if people else "Goal",
+            "assist": people[1] if len(people) > 1 else "",
+            "team": "home" if alike(m["homeFull"], team) >= alike(m["awayFull"], team) else "away",
+            "kind": kind})
+    if len(goals) != m["hs"] + m["as"]:
+        raise RuntimeError("goal list is incomplete")
+    return goals
+
+def how(g):
+    k = g["kind"]
+    for word, label in (("own goal", "Own goal"), ("penalty", "Penalty"), ("header", "Header"),
+                        ("free kick", "Free kick"), ("outside the box", "Long range strike")):
+        if word in k:
+            return label
+    return "Goal"
+
+def point(a, b, p):
+    p = max(0, min(1, p))
+    return (a[0] + (b[0] - a[0]) * p, a[1] + (b[1] - a[1]) * p)
+
+def dot(d, xy, r, fill):
+    d.ellipse([xy[0] - r, xy[1] - r, xy[0] + r, xy[1] + r], fill=fill, outline="white", width=4)
+
+def goal_frame(m, g, goals, p):  # p runs 0..1 through one goal
+    im = Image.new("RGB", (W, H), (14, 95, 50))
+    d = ImageDraw.Draw(im)
+    for i in range(0, 10, 2):
+        d.rectangle([0, 400 + i * 100, W, 500 + i * 100], fill=(18, 110, 58))
+    for box in ([60, 500, 1020, 1400], [230, 500, 850, 920], [390, 500, 690, 650]):
+        d.rectangle(box, outline="white", width=6)
+    d.rectangle([420, 440, 660, 500], outline="white", width=8)  # goal
+    k = g["kind"]
+    shooter = [540, 800]
+    if "outside the box" in k: shooter = [540, 1060]
+    if "six yard" in k or "very close range" in k: shooter = [540, 590]
+    if "penalty" in k and "penalty area" not in k: shooter = [540, 780]
+    if "left side" in k: shooter[0] = 340
+    if "right side" in k: shooter[0] = 740
+    target = (450 if "left corner" in k else 630 if "right corner" in k else 540, 465)
+    passer = (150 if shooter[0] > 540 else 930, shooter[1] + 180)
+    team, other = colour(m[g["team"]]), colour(m["away" if g["team"] == "home" else "home"])
+    keeper = point((540, 525), (1080 - target[0], 525), (p - 0.45) * 5)
+    for xy in ((420, 700), (660, 720)):
+        dot(d, xy, 30, other)
+    dot(d, keeper, 34, (40, 40, 40))
+    start = passer if g["assist"] else (shooter[0], shooter[1] + 280)
+    at = point(start, shooter, (p - 0.1) / 0.1) if p > 0.3 else start
+    run = point((shooter[0], shooter[1] + 280), shooter, p / 0.3)
+    if g["assist"]:
+        dot(d, passer, 34, team)
+        ball = point(passer, shooter, (p - 0.15) / 0.2)
+    else:
+        ball = (run[0], run[1] - 45)
+    if p > 0.45:
+        ball = point(shooter, target, (p - 0.45) / 0.15)
+        d.line([tuple(shooter), ball], fill=GOLD, width=8)
+    dot(d, run, 40, team)
+    dot(d, ball, 20, "white")
+    hs = sum(x["team"] == "home" for x in goals[:goals.index(g) + (p >= 0.6)])
+    aw = goals.index(g) + (p >= 0.6) - hs
+    text(d, 150, f"{m['home']}  {hs} - {aw}  {m['away']}", 72)
+    text(d, 290, f"{g['minute']}  {m[g['team']]}", 64, GOLD)
+    if p >= 0.6:
+        text(d, 1180, "GOAL!", 220, GOLD)
+    text(d, 1510, g["scorer"], 90)
+    text(d, 1620, how(g), 60, GOLD)
+    if g["assist"]:
+        text(d, 1710, "Assist: " + g["assist"], 48)
+    text(d, 1850, "Illustration, not match footage", 34, (200, 230, 210))
+    return im
+
+def frame(m, t):
+    goals = m.get("goals")
+    if goals and 3 <= t < 24:
+        slot = 21 / len(goals)
+        i = min(len(goals) - 1, int((t - 3) / slot))
+        return goal_frame(m, goals[i], goals, (t - 3 - i * slot) / slot)
+    return base_frame(m, t)
+
 def music(path, rate=44100):  # original beat made here, so no copyright claims
     chords = [(220, 262, 330), (175, 220, 262), (262, 330, 392), (196, 247, 294)]
     out = array.array("h")
@@ -105,12 +226,17 @@ def music(path, rate=44100):  # original beat made here, so no copyright claims
         w.writeframes(out.tobytes())
 
 def voice(m, path):
-    script = (f"Full time in the {m['league']}. {m['home']} against {m['away']}. "
-              f"The final score: {m['home']} {m['hs']}, {m['away']} {m['as']}. "
-              f"{verdict(m)} Follow for more results.")
+    lines = []
+    for g in m.get("goals", []):
+        note = how(g)
+        lines.append(f"{g['scorer']}, {note.lower()}." if note != "Goal" else f"{g['scorer']} scores.")
+    if len(lines) > 4:
+        lines = ["The scorers: " + ", ".join(g["scorer"] for g in m["goals"]) + "."]
+    script = (f"{m['home']} against {m['away']}. {' '.join(lines)} "
+              f"Full time: {m['home']} {m['hs']}, {m['away']} {m['as']}. {verdict(m)}")
     try:
         subprocess.run(["edge-tts", "--voice", os.getenv("VOICE") or "en-GB-RyanNeural",
-                        "--text", script, "--write-media", str(path)], check=True, timeout=90)
+                        "--rate", "+10%", "--text", script, "--write-media", str(path)], check=True, timeout=90)
         return path.stat().st_size > 0
     except Exception as e:
         print("Voiceover skipped:", e)
@@ -194,11 +320,20 @@ def publish():
 if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "demo":
-        render({"league": "Demo League", "home": "Lions", "away": "Eagles", "hs": 3, "as": 1}, Path("demo.mp4"))
+        render({"league": "Demo League", "home": "Lions", "away": "Eagles", "hs": 2, "as": 1, "goals": [
+            {"minute": "12'", "scorer": "A. Silva", "assist": "B. Jones", "team": "home", "kind": "header centre of the box"},
+            {"minute": "55'", "scorer": "C. Brown", "assist": "", "team": "away", "kind": "penalty"},
+            {"minute": "88'", "scorer": "D. Perera", "assist": "E. Fernando", "team": "home", "kind": "outside the box right corner"}]},
+            Path("demo.mp4"))
     elif cmd == "render":
         m = next_match()
         PENDING.unlink(missing_ok=True)
         if m:
+            try:
+                m["goals"] = goal_events(m)
+                print("Goal animation:", len(m["goals"]), "goals")
+            except Exception as e:
+                print("Goal animation skipped:", e)
             render(m, Path(f"docs/{m['id']}.mp4"))
             PENDING.write_text(json.dumps(m))
             for old in sorted(Path("docs").glob("*.mp4"), key=lambda p: int(p.stem))[:-20]:
