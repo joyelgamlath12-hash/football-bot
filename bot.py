@@ -278,6 +278,26 @@ def channels():
         q = "query($i: ChannelsInput!) { channels(input: $i) { id service } }"
         yield from buffer(q, {"i": {"organizationId": org["id"]}})["channels"]
 
+def youtube_upload(m):  # direct YouTube Data API upload, no Buffer limit
+    r = requests.post("https://oauth2.googleapis.com/token", timeout=60, data={
+        "client_id": os.environ["YT_CLIENT_ID"], "client_secret": os.environ["YT_CLIENT_SECRET"],
+        "refresh_token": os.environ["YT_REFRESH_TOKEN"], "grant_type": "refresh_token"})
+    if not r.ok:
+        raise RuntimeError("YouTube login failed: " + r.text[:200])
+    video = Path(f"docs/{m['id']}.mp4").read_bytes()
+    r = requests.post("https://www.googleapis.com/upload/youtube/v3/videos",
+        params={"uploadType": "resumable", "part": "snippet,status"}, timeout=60,
+        headers={"Authorization": "Bearer " + r.json()["access_token"], "X-Upload-Content-Type": "video/mp4",
+                 "X-Upload-Content-Length": str(len(video))},
+        json={"snippet": {"title": title(m), "description": title(m) + " #football #shorts", "categoryId": "17"},
+              "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False}})
+    if not r.ok:
+        raise RuntimeError("YouTube refused: " + r.text[:300])
+    r = requests.put(r.headers["Location"], data=video, headers={"Content-Type": "video/mp4"}, timeout=600)
+    if not r.ok:
+        raise RuntimeError("YouTube upload failed: " + r.text[:300])
+    print("Sent: youtube (direct)", r.json()["id"], r.json().get("status", {}).get("privacyStatus"))
+
 def publish():
     m = json.loads(PENDING.read_text())
     url = f"{os.environ['PAGES_URL'].rstrip('/')}/{m['id']}.mp4"
@@ -293,10 +313,18 @@ def publish():
             "facebook": {"facebook": {"type": "reel"}}, "tiktok": None}
     mutation = """mutation($i: CreatePostInput!) { createPost(input: $i) {
       ... on PostActionSuccess { post { id } } ... on MutationError { message } } }"""
-    failed = False
+    failed = yt_failed = False
+    direct = all(os.getenv(k) for k in ("YT_CLIENT_ID", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN"))
+    if direct and "youtube" not in rec["sent"]:
+        try:
+            youtube_upload(m)
+            rec["sent"].append("youtube")
+        except Exception as e:
+            yt_failed = True  # do not block TikTok/Facebook for later matches
+            print("Failed: youtube", e)
     for c in channels():
         s = c["service"]
-        if s not in meta or s in rec["sent"]:
+        if s not in meta or s in rec["sent"] or (s == "youtube" and direct):
             continue
         # Buffer free plan: keep YouTube to one Short per 24 hours
         if s == "youtube" and time.time() - done.get("_youtube_last", 0) < 24.25 * 3600:
@@ -320,7 +348,7 @@ def publish():
             print("Failed:", s, e)
     rec["complete"] = not failed and bool(rec["sent"])
     STATE.write_text(json.dumps(done))
-    if failed or not rec["sent"]:
+    if failed or yt_failed or not rec["sent"]:
         sys.exit(1)
 
 if __name__ == "__main__":
