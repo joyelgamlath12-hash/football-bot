@@ -10,10 +10,11 @@ concurrency: football-bot
 jobs:
   run:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       FOOTBALL_TOKEN: ${{ secrets.FOOTBALL_TOKEN }}
       BUFFER_KEY: ${{ secrets.BUFFER_KEY }}
-      COMPETITION: PL
+      COMPETITIONS: PL,PD,SA,BL1,FL1,CL
       PAGES_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
       GH_TOKEN: ${{ github.token }}
     steps:
