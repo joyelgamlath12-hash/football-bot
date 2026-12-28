@@ -28,6 +28,8 @@ def next_match():
             print("League skipped:", comp, e)
             time.sleep(7)
             continue
+        states = [x["status"] for x in r.json()["matches"]]
+        print(comp, "matches:", {k: states.count(k) for k in set(states)})
         for m in r.json()["matches"]:
             if m["status"] == "FINISHED" and not done.get(str(m["id"]), {}).get("complete"):
                 score = m["score"]["fullTime"]
@@ -296,7 +298,9 @@ def youtube_upload(m):  # direct YouTube Data API upload, no Buffer limit
     r = requests.put(r.headers["Location"], data=video, headers={"Content-Type": "video/mp4"}, timeout=600)
     if not r.ok:
         raise RuntimeError("YouTube upload failed: " + r.text[:300])
+    video_id = r.json()["id"]
     print("Sent: youtube (direct)", r.json()["id"], r.json().get("status", {}).get("privacyStatus"))
+    return video_id
 
 def publish():
     m = json.loads(PENDING.read_text())
@@ -317,7 +321,7 @@ def publish():
     direct = all(os.getenv(k) for k in ("YT_CLIENT_ID", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN"))
     if direct and "youtube" not in rec["sent"]:
         try:
-            youtube_upload(m)
+            rec["yt"] = youtube_upload(m)
             rec["sent"].append("youtube")
         except Exception as e:
             yt_failed = True  # do not block TikTok/Facebook for later matches
@@ -351,6 +355,31 @@ def publish():
     if failed or yt_failed or not rec["sent"]:
         sys.exit(1)
 
+def backfill():  # upload older videos that never really reached YouTube
+    if not all(os.getenv(k) for k in ("YT_CLIENT_ID", "YT_CLIENT_SECRET", "YT_REFRESH_TOKEN")):
+        sys.exit("YouTube secrets missing: need YT_CLIENT_ID, YT_CLIENT_SECRET, YT_REFRESH_TOKEN")
+    done, count = load(), 0
+    for key, rec in done.items():
+        # 560702 is the one video that Buffer did publish to YouTube
+        if key.startswith("_") or key == "560702" or "yt" in rec or not Path(f"docs/{key}.mp4").exists():
+            continue
+        r = requests.get(f"https://api.football-data.org/v4/matches/{key}",
+                         headers={"X-Auth-Token": os.environ["FOOTBALL_TOKEN"]}, timeout=30)
+        r.raise_for_status()
+        x = r.json()
+        score = x["score"]["fullTime"]
+        rec["yt"] = youtube_upload({"id": key, "league": x["competition"]["name"],
+            "home": x["homeTeam"]["shortName"], "away": x["awayTeam"]["shortName"],
+            "hs": score["home"], "as": score["away"]})
+        if "youtube" not in rec["sent"]:
+            rec["sent"].append("youtube")
+        STATE.write_text(json.dumps(done))
+        count += 1
+        if count == 3:  # a few per run, so the channel is not flooded
+            break
+        time.sleep(7)
+    print("Backfilled:", count)
+
 if __name__ == "__main__":
     cmd = sys.argv[1]
     if cmd == "demo":
@@ -374,5 +403,7 @@ if __name__ == "__main__":
                 old.unlink()
         else:
             print("No new finished match")
+    elif cmd == "backfill":
+        backfill()
     elif cmd == "publish":
         publish()
